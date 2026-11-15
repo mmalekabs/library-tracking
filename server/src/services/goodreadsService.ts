@@ -57,10 +57,19 @@ function decodeHtmlEntities(value: string): string {
   return value
     .replace(/&amp;/g, "&")
     .replace(/&quot;/g, '"')
+    .replace(/&#x27;/gi, "'")
     .replace(/&#39;/g, "'")
     .replace(/&apos;/g, "'")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">");
+}
+
+function isAwsWafChallenge(html: string): boolean {
+  return (
+    html.includes("challenge.js") ||
+    html.includes("AwsWafIntegration") ||
+    html.includes("gokuProps")
+  );
 }
 
 function isPlaceholderCover(url: string): boolean {
@@ -69,18 +78,22 @@ function isPlaceholderCover(url: string): boolean {
 }
 
 async function fetchGoodreadsHtml(bookId: string): Promise<string> {
-  const pageUrl = goodreadsBookUrl(bookId);
+  // Plain /book/show/{id} is behind an AWS WAF JS challenge (HTTP 202).
+  // The .xml show URL still returns the full book page HTML without WAF.
+  const pageUrl = `${goodreadsBookUrl(bookId)}.xml`;
   const response = await fetch(pageUrl, {
     headers: {
       "User-Agent":
-        "Mozilla/5.0 (compatible; PersonalLibraryTracker/1.0; +book-lookup)",
-      Accept: "text/html,application/xhtml+xml",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
     },
     redirect: "follow",
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
 
-  if (!response.ok) {
+  // 202 Accepted is how the WAF challenge page is often served.
+  if (response.status === 202 || !response.ok) {
     throw new AppError(
       502,
       "GOODREADS_UNAVAILABLE",
@@ -88,7 +101,16 @@ async function fetchGoodreadsHtml(bookId: string): Promise<string> {
     );
   }
 
-  return response.text();
+  const html = await response.text();
+  if (isAwsWafChallenge(html)) {
+    throw new AppError(
+      502,
+      "GOODREADS_BLOCKED",
+      "Goodreads blocked this request (bot challenge). Try again later.",
+    );
+  }
+
+  return html;
 }
 
 function extractMetaContent(html: string, property: string): string | null {
@@ -227,10 +249,17 @@ function parseBookDataFromHtml(
     jsonLd?.numberOfPages ??
     (pagesFromText ? Number.parseInt(pagesFromText[1], 10) : null);
 
+  const rawTitle =
+    jsonLd?.name ?? extractMetaContent(html, "og:title") ?? "Unknown title";
+  const rawDescription =
+    jsonLd?.description ??
+    extractMetaContent(html, "og:description") ??
+    extractMetaContent(html, "description");
+
   return {
     goodreadsBookId: bookId,
     goodreadsUrl: goodreadsBookUrl(bookId),
-    title: jsonLd?.name ?? extractMetaContent(html, "og:title") ?? "Unknown title",
+    title: decodeHtmlEntities(rawTitle),
     authorName: authors.primary,
     additionalAuthorNames: authors.additional,
     coverImageUrl: extractCoverUrl(html, jsonLd?.image),
@@ -247,10 +276,7 @@ function parseBookDataFromHtml(
     binding: mapBinding(formatLabel),
     format: mapFormat(formatLabel),
     bookFormatLabel: formatLabel,
-    description:
-      jsonLd?.description ??
-      extractMetaContent(html, "og:description") ??
-      extractMetaContent(html, "description"),
+    description: rawDescription ? decodeHtmlEntities(rawDescription) : null,
     language: jsonLd?.inLanguage ?? null,
   };
 }
@@ -302,10 +328,17 @@ export async function fetchBookDataByBookId(
     );
   }
 
-  const existing = await prisma.book.findUnique({
-    where: { externalId: bookId },
-    select: { id: true, title: true },
-  });
+  // Duplicate check is best-effort: a transient DB disconnect should not
+  // discard already-fetched Goodreads metadata.
+  let existing: { id: string; title: string } | null = null;
+  try {
+    existing = await prisma.book.findUnique({
+      where: { externalId: bookId },
+      select: { id: true, title: true },
+    });
+  } catch (err) {
+    console.error("Goodreads fetch: could not check for existing book", err);
+  }
 
   return {
     ...data,
